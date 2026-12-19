@@ -31,6 +31,12 @@ The window opens after about 20-30 seconds, while it collects the system informa
 & ([scriptblock]::Create((iwr -Uri "https://raw.githubusercontent.com/srlsec/windoct/refs/heads/main/windoct.ps1").Content)) -ReportPath "$env:USERPROFILE\Desktop\pc-report.txt"
 ```
 
+**Troubleshooting:** if you see `Unexpected attribute 'CmdletBinding'`, the downloaded copy starts with a byte-order mark. This version of the script is saved without one, but this command works in either case:
+
+```powershell
+iex (iwr -Uri "https://raw.githubusercontent.com/srlsec/windoct/refs/heads/main/windoct.ps1").Content.TrimStart([char]0xFEFF)
+```
+
 > Only run scripts from the internet that you trust. You can read [windoct.ps1](windoct.ps1) first: it is a single plain-text file.
 
 ---
@@ -87,6 +93,7 @@ Every tab can be copied or saved as a text report with the **Copy Report** / **S
 
 ### Notes
 
+- **For contributors:** keep `windoct.ps1` saved as **UTF-8 without BOM** and ASCII-only. A byte-order mark breaks the `iex` one-liner, and non-ASCII characters break Windows PowerShell 5.1 when the file has no BOM.
 - **Wi-Fi details** (signal, channel, BSSID): Windows 11 24H2+ hides these unless **Location** is turned on or the tool runs as administrator.
 - **Not shown**: live core voltage, memory timings, raw SPD data and CPU temperature. These need a kernel driver, which this tool deliberately does not use.
 - The **speed test** uses Cloudflare by default and about 100 MB - 1 GB of data per run.
