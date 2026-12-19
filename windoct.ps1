@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     WinDoct - system information and PC health tool written in PowerShell
@@ -485,6 +485,205 @@ public static class PcInfoAudio
     }
 }
 '@
+#region ---------- Network tool helpers (ping / traceroute probes, speed test) ----------
+$netToolsSource = @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
+
+public class WdProbeResult
+{
+    public string Status = "";     // Success, TtlExpired, TimedOut, ... or Error
+    public string Address = "";
+    public double Ms;
+    public int Ttl;
+}
+
+public static class WdNetProbe
+{
+    static WdNetProbe() { int w, c; ThreadPool.GetMinThreads(out w, out c); ThreadPool.SetMinThreads(Math.Max(w, 64), c); }
+
+    // Resolve a name to its first IPv4 address (or IPv6 if that is all there is)
+    public static string Resolve(string host)
+    {
+        IPAddress ip;
+        if (IPAddress.TryParse(host, out ip)) return ip.ToString();
+        IPAddress[] all = Dns.GetHostAddresses(host);
+        foreach (IPAddress a in all) if (a.AddressFamily == AddressFamily.InterNetwork) return a.ToString();
+        if (all.Length > 0) return all[0].ToString();
+        throw new Exception("No address found for " + host);
+    }
+
+    // One ICMP echo with the given TTL, run on the thread pool
+    public static Task<WdProbeResult> Probe(string ip, int ttl, int timeoutMs)
+    {
+        return Task.Run(() =>
+        {
+            var r = new WdProbeResult { Ttl = ttl };
+            try
+            {
+                using (var p = new Ping())
+                {
+                    var sw = Stopwatch.StartNew();
+                    PingReply rep = p.Send(ip, timeoutMs, new byte[32], new PingOptions(ttl, true));
+                    sw.Stop();
+                    r.Status = rep.Status.ToString();
+                    r.Address = rep.Address != null ? rep.Address.ToString() : "";
+                    r.Ms = (rep.Status == IPStatus.Success && rep.RoundtripTime > 0) ? rep.RoundtripTime : Math.Round(sw.Elapsed.TotalMilliseconds, 1);
+                }
+            }
+            catch (Exception ex) { r.Status = "Error: " + (ex.InnerException ?? ex).Message; }
+            return r;
+        });
+    }
+
+    public static Task<string> ReverseDns(string ip)
+    {
+        return Task.Run(() => { try { return Dns.GetHostEntry(ip).HostName; } catch { return ""; } });
+    }
+}
+
+public static class WdSpeedTest
+{
+    static long bytes;
+    static volatile bool cancel;
+    static Stopwatch phaseClock = new Stopwatch();
+    public static volatile bool Running;
+    public static volatile string Phase = "";
+    public static double LatencyMs, DownMbps, UpMbps;
+    public static string Error = "";
+    public static long Bytes { get { return Interlocked.Read(ref bytes); } }
+    public static double PhaseSeconds { get { return phaseClock.Elapsed.TotalSeconds; } }
+
+    public static void Start(string downUrl, string upUrl, int seconds)
+    {
+        if (Running) return;
+        Running = true; cancel = false; Error = ""; LatencyMs = DownMbps = UpMbps = 0; Phase = "Starting";
+        var t = new Thread(() => Run(downUrl, upUrl, seconds)) { IsBackground = true, Name = "WdSpeedTest" };
+        t.Start();
+    }
+
+    public static void Stop() { cancel = true; }
+
+    static string Url(string template, long size) { return template.Replace("{bytes}", size.ToString()); }
+
+    static void Run(string downUrl, string upUrl, int seconds)
+    {
+        try
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            ServicePointManager.DefaultConnectionLimit = Math.Max(ServicePointManager.DefaultConnectionLimit, 32);
+            ServicePointManager.Expect100Continue = false;
+
+            // Latency: best of 5 small HTTP requests
+            Phase = "Latency";
+            double best = double.MaxValue;
+            for (int i = 0; i < 5 && !cancel; i++)
+            {
+                var sw = Stopwatch.StartNew();
+                var req = (HttpWebRequest)WebRequest.Create(Url(downUrl, 0));
+                req.Timeout = 5000;
+                if (!downUrl.Contains("{bytes}")) req.Method = "HEAD";
+                using (var resp = req.GetResponse()) { }
+                sw.Stop();
+                if (i > 0) best = Math.Min(best, sw.Elapsed.TotalMilliseconds);   // first one includes TLS setup
+            }
+            LatencyMs = best == double.MaxValue ? 0 : Math.Round(best, 1);
+
+            DownMbps = RunPhase("Download", 4, seconds, () =>
+            {
+                var req = (HttpWebRequest)WebRequest.Create(Url(downUrl, 25000000));
+                req.Timeout = 15000; req.ReadWriteTimeout = 15000;
+                using (var resp = req.GetResponse())
+                using (var s = resp.GetResponseStream())
+                {
+                    var buf = new byte[65536];
+                    int n;
+                    while (!cancel && phaseClock.Elapsed.TotalSeconds < seconds && (n = s.Read(buf, 0, buf.Length)) > 0)
+                        Interlocked.Add(ref bytes, n);
+                }
+            });
+
+            if (!string.IsNullOrEmpty(upUrl) && !cancel)
+            {
+                UpMbps = RunPhase("Upload", 3, seconds, () =>
+                {
+                    const int size = 8000000;
+                    var req = (HttpWebRequest)WebRequest.Create(upUrl);
+                    req.Method = "POST";
+                    req.ContentType = "application/octet-stream";
+                    req.ContentLength = size;
+                    req.AllowWriteStreamBuffering = false;
+                    req.Timeout = 15000; req.ReadWriteTimeout = 15000;
+                    var buf = new byte[65536];
+                    new Random().NextBytes(buf);
+                    using (var s = req.GetRequestStream())
+                    {
+                        int sent = 0;
+                        while (sent < size)
+                        {
+                            int n = Math.Min(buf.Length, size - sent);
+                            s.Write(buf, 0, n);
+                            sent += n;
+                            Interlocked.Add(ref bytes, n);
+                            if (cancel || phaseClock.Elapsed.TotalSeconds >= seconds) { req.Abort(); return; }
+                        }
+                    }
+                    using (var resp = req.GetResponse()) { }
+                });
+            }
+        }
+        catch (Exception ex) { Error = (ex.InnerException ?? ex).Message; }
+        finally { Phase = cancel ? "Stopped" : "Done"; phaseClock.Stop(); Running = false; }
+    }
+
+    // Runs `streams` parallel workers that repeat `work` until the time is up; returns Mbps
+    static double RunPhase(string name, int streams, int seconds, Action work)
+    {
+        Interlocked.Exchange(ref bytes, 0);
+        phaseClock.Restart();
+        Phase = name;
+        string firstError = null;
+        var threads = new Thread[streams];
+        for (int i = 0; i < streams; i++)
+        {
+            threads[i] = new Thread(() =>
+            {
+                while (!cancel && phaseClock.Elapsed.TotalSeconds < seconds)
+                {
+                    try { work(); }
+                    catch (Exception ex)
+                    {
+                        if (cancel || phaseClock.Elapsed.TotalSeconds >= seconds) break;
+                        if (firstError == null) firstError = (ex.InnerException ?? ex).Message;
+                        Thread.Sleep(300);
+                    }
+                }
+            }) { IsBackground = true };
+            threads[i].Start();
+        }
+        // Skip the first second (TCP ramp-up, and upload data that only filled the send buffer)
+        while (phaseClock.Elapsed.TotalSeconds < 1.0 && !cancel) Thread.Sleep(20);
+        long warmBytes = Bytes;
+        double warmSecs = phaseClock.Elapsed.TotalSeconds;
+        foreach (var t in threads) t.Join(TimeSpan.FromSeconds(seconds + 20));
+        double secs = Math.Min(phaseClock.Elapsed.TotalSeconds, seconds) - warmSecs;
+        if (Bytes == 0 && firstError != null) throw new Exception(name + " failed: " + firstError);
+        return secs > 0.5 ? Math.Round((Bytes - warmBytes) * 8 / secs / 1e6, 1) : 0;
+    }
+}
+'@
+$script:NetToolsAvailable = $true
+if (-not ('WdNetProbe' -as [type])) {
+    try { Add-Type -TypeDefinition $netToolsSource -Language CSharp -ErrorAction Stop } catch { $script:NetToolsAvailable = $false; $script:NetToolsError = $_.Exception.Message }
+}
+#endregion
+
 $script:AudioAvailable = $true
 if (-not ('PcInfoAudio' -as [type])) {
     try { Add-Type -TypeDefinition $audioSource -Language CSharp -ErrorAction Stop } catch { $script:AudioAvailable = $false }
@@ -1782,6 +1981,98 @@ function Get-HealthData {
 }
 
 # Every problem found on the PC, in one list (Health tab banner and report summary)
+#region ---------- Battery ----------
+function Format-Wh($mWh) { if ($null -eq $mWh -or $mWh -le 0) { return 'n/a' } ; return Format-Inv '{0:0.0} Wh' ($mWh / 1000) }
+function Format-Hours([double]$Hours) {
+    if ($Hours -le 0 -or $Hours -gt 48) { return 'n/a' }
+    $m = [int][math]::Round($Hours * 60)
+    return '{0} h {1:00} min' -f [math]::Floor($m / 60), ($m % 60)
+}
+
+# Static battery facts: design / full-charge capacity, health, cycles
+function Get-BatteryData {
+    $wb = @(Get-CimSafe 'Win32_Battery')
+    if ($wb.Count -eq 0) { return @{ Present = $false; Info = [ordered]@{ 'Battery' = 'No battery (desktop PC or battery not detected)' } } }
+    $pb = @(Get-CimSafe 'Win32_PortableBattery')
+    $wmi = { param($c) try { @(Get-CimInstance -Namespace root\wmi -ClassName $c -ErrorAction Stop) } catch { @() } }
+    $full   = (@(& $wmi 'BatteryFullChargedCapacity') | Measure-Object FullChargedCapacity -Sum).Sum
+    $cycles = @(& $wmi 'BatteryCycleCount' | ForEach-Object { $_.CycleCount }) | Where-Object { $_ -gt 0 }
+    $design = ($pb | Measure-Object DesignCapacity -Sum).Sum
+    $chemNames = @{ 1 = 'Other'; 3 = 'Lead acid'; 4 = 'Nickel cadmium'; 5 = 'Nickel metal hydride'; 6 = 'Lithium-ion'; 7 = 'Zinc air'; 8 = 'Lithium polymer' }
+    $chem = $chemNames[[int]$wb[0].Chemistry]
+    $maker = ($pb | Select-Object -First 1).Manufacturer
+
+    # Fill gaps from powercfg's battery report (no admin needed, under a second)
+    if (-not $design -or -not $full -or -not $chem -or -not $cycles) {
+        $xml = Join-Path ([IO.Path]::GetTempPath()) ("windoct-bat-{0}.xml" -f $PID)
+        try {
+            & "$env:SystemRoot\System32\powercfg.exe" /batteryreport /xml /output $xml 2>$null | Out-Null
+            if (Test-Path $xml) {
+                $b = @(([xml](Get-Content $xml -Raw)).BatteryReport.Batteries.Battery)
+                if (-not $design) { $design = ($b | ForEach-Object { [double]$_.DesignCapacity } | Measure-Object -Sum).Sum }
+                if (-not $full)   { $full   = ($b | ForEach-Object { [double]$_.FullChargeCapacity } | Measure-Object -Sum).Sum }
+                if (-not $cycles) { $cycles = @($b | ForEach-Object { [int]$_.CycleCount } | Where-Object { $_ -gt 0 }) }
+                if (-not $chem -and $b[0].Chemistry) {
+                    $chem = switch ($b[0].Chemistry) { 'LiP' { 'Lithium polymer' } 'LION' { 'Lithium-ion' } 'Li-I' { 'Lithium-ion' } default { $b[0].Chemistry } }
+                }
+                if (-not $maker) { $maker = $b[0].Manufacturer }
+            }
+        } catch { } finally { Remove-Item $xml -ErrorAction SilentlyContinue }
+    }
+
+    $health = if ($design -gt 0 -and $full -gt 0) { [math]::Round(100 * $full / $design) } else { $null }
+    $plan = 'n/a'
+    try { if ((& "$env:SystemRoot\System32\powercfg.exe" /getactivescheme) -match '\((.+)\)\s*$') { $plan = $Matches[1] } } catch { }
+
+    $info = [ordered]@{
+        'Name'                 = Format-Value $wb[0].Name
+        'Manufacturer'         = Format-Value $maker
+        'Chemistry'            = if ($chem) { $chem } else { 'n/a' }
+        'Batteries'            = $wb.Count
+        'Design Capacity'      = Format-Wh $design
+        'Full Charge Capacity' = Format-Wh $full
+        'Health'               = if ($null -ne $health) { "$health % of original capacity" } else { 'n/a' }
+        'Wear'                 = if ($null -ne $health) { '{0} % ({1} lost)' -f [math]::Max(0, 100 - $health), (Format-Wh ($design - $full)) } else { 'n/a' }
+        'Cycle Count'          = if ($cycles) { ($cycles -join ' + ') } else { 'n/a' }
+        'Power Plan'           = $plan
+    }
+    return @{ Present = $true; Info = $info; HealthPct = $health; FullCapacity = $full }
+}
+
+# Live battery values (refreshed every few seconds on the Battery tab)
+function Get-BatteryLive([double]$FullCapacity) {
+    Add-Type -AssemblyName System.Windows.Forms      # report mode runs before the UI loads it
+    $ps = [System.Windows.Forms.SystemInformation]::PowerStatus
+    $st = @(try { Get-CimInstance -Namespace root\wmi -ClassName BatteryStatus -ErrorAction Stop } catch { })
+    $remain = ($st | Measure-Object RemainingCapacity -Sum).Sum
+    $chgW   = ($st | Measure-Object ChargeRate -Sum).Sum / 1000
+    $disW   = ($st | Measure-Object DischargeRate -Sum).Sum / 1000
+    $volt   = ($st | Select-Object -First 1).Voltage
+    $charging = [bool]($st | Where-Object Charging)
+    $online = $ps.PowerLineStatus -eq 'Online'
+    $pct = [int][math]::Round($ps.BatteryLifePercent * 100)
+    if ($remain -and $FullCapacity -gt 0) { $pct = [int][math]::Min(100, [math]::Round(100 * $remain / $FullCapacity)) }
+
+    $status = if ($charging) { 'Charging' } elseif ($online -and $pct -ge 95) { 'Fully charged (plugged in)' } elseif ($online) { 'Plugged in, not charging' } else { 'On battery' }
+    $time = 'n/a'
+    if ($charging -and $chgW -gt 0 -and $FullCapacity -gt $remain) { $time = (Format-Hours (($FullCapacity - $remain) / 1000 / $chgW)) + ' until full' }
+    elseif (-not $online -and $disW -gt 0 -and $remain) { $time = (Format-Hours ($remain / 1000 / $disW)) + ' left' }
+    elseif (-not $online -and $ps.BatteryLifeRemaining -gt 0) { $time = (Format-Hours ($ps.BatteryLifeRemaining / 3600)) + ' left' }
+
+    $rate = if ($charging -and $chgW -gt 0) { Format-Inv 'Charging at {0:0.0} W' $chgW } elseif ($disW -gt 0) { Format-Inv 'Using {0:0.0} W' $disW } else { '0 W' }
+    return [ordered]@{
+        'Charge'       = "$pct %"
+        'Status'       = $status
+        'Power Source' = if ($online) { 'AC adapter' } else { 'Battery' }
+        'Remaining'    = Format-Wh $remain
+        'Power Rate'   = $rate
+        'Voltage'      = if ($volt) { Format-Inv '{0:0.00} V' ($volt / 1000) } else { 'n/a' }
+        'Time'         = $time
+        '_pct'         = $pct
+    }
+}
+#endregion
+
 function Get-HealthWarnings($D) {
     $w = New-Object System.Collections.Generic.List[string]
     $u = $D.Updates
@@ -1794,6 +2085,9 @@ function Get-HealthWarnings($D) {
     if ($h.Unexpected) { $w.Add("$($h.Unexpected) unexpected shutdown(s) in the last 30 days") }
     if ($h.AppCrashes -ge 10) { $w.Add("$($h.AppCrashes) app crashes in the last 30 days") }
     if ($h.BadDevices) { $w.Add("$($h.BadDevices) device(s) with driver problems") }
+    if ($D.Battery -and $D.Battery.Present -and $null -ne $D.Battery.HealthPct -and $D.Battery.HealthPct -lt 60) {
+        $w.Add("Battery is worn: only $($D.Battery.HealthPct)% of its original capacity left")
+    }
     foreach ($x in @($D.Storage.Warnings)) { if ($x) { $w.Add($x) } }
     foreach ($x in @($D.Security.Warnings)) { if ($x) { $w.Add($x) } }
     return $w
@@ -1817,6 +2111,7 @@ function Get-AllData {
         Network  = @{ Adapters = @(Get-NetworkAdapterData); Wifi = Get-WifiData }
         Updates  = Get-UpdateData
         Health   = Get-HealthData
+        Battery  = Get-BatteryData
     }
     $d.Warnings = @(Get-HealthWarnings $d)
     return $d
@@ -2113,6 +2408,12 @@ function Get-ReportText {
     foreach ($x in @($d.Updates.History | Select-Object -First 10)) { $i++; $hist["$i"] = '{0}  {1,-10} {2}' -f $x['Date'], $x['Result'], $x['Title'] }
     if ($i) { & $write 'Recent Updates' $hist }
     & $write 'System Health' $d.Health.Info
+    & $write 'Battery' $d.Battery.Info
+    if ($d.Battery.Present) {
+        $bl = Get-BatteryLive $d.Battery.FullCapacity
+        $bl.Remove('_pct')
+        & $write 'Battery Status' $bl
+    }
     $ev = [ordered]@{}
     $i = 0
     foreach ($x in @($d.Health.Events | Select-Object -First 15)) { $i++; $ev["$i"] = '{0}  {1}: {2}' -f $x['Date'], $x['Type'], $x['Details'] }
@@ -3159,6 +3460,803 @@ $btnNicRefresh.Add_Click({
     Update-NicList
 })
 
+# ---- Net Tools tab: continuous ping, live traceroute, speed test ----
+$page = New-Tab 'Net Tools'
+$script:NetToolsPage = $page
+
+# Line graph: each series is @{ Values = List[double]; Color; Capacity }. NaN = lost packet (red tick).
+function Show-LiveGraph($Ctl, $Gfx, $Series, [double]$MinTop, [string]$Unit) {
+    $w = $Ctl.ClientSize.Width; $h = $Ctl.ClientSize.Height
+    $Gfx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $max = $MinTop
+    foreach ($s in $Series) { foreach ($v in $s.Values) { if (-not [double]::IsNaN($v) -and $v -gt $max) { $max = $v } } }
+    $max = [math]::Ceiling($max * 1.15)
+    $grid = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(230, 230, 230))
+    for ($i = 1; $i -lt 4; $i++) { $gy = [int]($h * $i / 4); $Gfx.DrawLine($grid, 0, $gy, $w, $gy) }
+    $grid.Dispose()
+    $font = [System.Drawing.Font]::new('Segoe UI', [single]7.5)
+    $Gfx.DrawString(("{0} {1}" -f $max, $Unit), $font, [System.Drawing.Brushes]::Gray, 2, 1)
+    foreach ($s in $Series) {
+        $vals = $s.Values; $cap = [math]::Max(2, $s.Capacity)
+        if ($vals.Count -eq 0) { continue }
+        $step = ($w - 1) / ($cap - 1)
+        # Offset given: draw from the left starting at that slot; otherwise newest value at the right edge
+        $x0 = if ($s.ContainsKey('Offset')) { $s.Offset * $step } else { ($w - 1) - ($vals.Count - 1) * $step }
+        $pen = New-Object System.Drawing.Pen ($s.Color, [single]1.6)
+        $red = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(150, 220, 40, 40), [single]2)
+        $prev = $null
+        for ($i = 0; $i -lt $vals.Count; $i++) {
+            $x = [single]($x0 + $i * $step)
+            if ([double]::IsNaN($vals[$i])) { $Gfx.DrawLine($red, $x, 0, $x, $h); $prev = $null; continue }
+            $y = [single](($h - 2) - ($vals[$i] / $max) * ($h - 14))
+            if ($prev) { $Gfx.DrawLine($pen, $prev[0], $prev[1], $x, $y) } else { $Gfx.FillEllipse((New-Object System.Drawing.SolidBrush $s.Color), $x - 1.5, $y - 1.5, 3, 3) }
+            $prev = @($x, $y)
+        }
+        $pen.Dispose(); $red.Dispose()
+    }
+    $font.Dispose()
+}
+
+function New-NtLabel($Parent, [string]$Text, [int]$X, [int]$Y, [int]$W) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $Text
+    $l.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+    $l.Location = [System.Drawing.Point]::new($X, $Y)
+    $l.Size = [System.Drawing.Size]::new($W, 23)
+    $Parent.Controls.Add($l)
+    return $l
+}
+function New-NtButton($Parent, [string]$Text, [int]$X, [int]$Y, [int]$W, [string]$Tip) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $Text
+    $b.Location = [System.Drawing.Point]::new($X, $Y)
+    $b.Size = [System.Drawing.Size]::new($W, 25)
+    $b.Anchor = [System.Windows.Forms.AnchorStyles]'Top, Right'
+    if ($Tip) { $script:Tips.SetToolTip($b, $Tip) }
+    $Parent.Controls.Add($b)
+    return $b
+}
+function New-NtGraph($Parent, [int]$Y, [int]$H) {
+    $p = New-Object System.Windows.Forms.PictureBox
+    $p.Location = [System.Drawing.Point]::new(8, $Y)
+    $p.Size = [System.Drawing.Size]::new(388, $H)
+    $p.BackColor = [System.Drawing.Color]::White
+    $p.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $Parent.Controls.Add($p)
+    return $p
+}
+
+# ---------- Continuous ping ----------
+$g = New-Group $page 'Continuous Ping (live)' 6 4 404 222
+$null = New-NtLabel $g 'Host' 4 20 36
+$script:PgHost = New-Object System.Windows.Forms.TextBox
+$script:PgHost.Text = '8.8.8.8'
+$script:PgHost.Location = [System.Drawing.Point]::new(44, 21)
+$script:PgHost.Size = [System.Drawing.Size]::new(170, 23)
+$g.Controls.Add($script:PgHost)
+$script:PgInterval = New-Object System.Windows.Forms.ComboBox
+$script:PgInterval.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+[void]$script:PgInterval.Items.AddRange(@('every 0.5 s', 'every 1 s', 'every 2 s', 'every 5 s'))
+$script:PgInterval.SelectedIndex = 1
+$script:PgInterval.Location = [System.Drawing.Point]::new(220, 21)
+$script:PgInterval.Size = [System.Drawing.Size]::new(86, 23)
+$g.Controls.Add($script:PgInterval)
+$script:PgBtn = New-NtButton $g 'Start' 312 20 84 'Pings the host until you press Stop. Red lines on the graph are lost packets.'
+$script:PgGraph = New-NtGraph $g 50 120
+$script:PgStats = New-Object System.Windows.Forms.TextBox
+$script:PgStats.ReadOnly = $true
+$script:PgStats.BackColor = [System.Drawing.SystemColors]::Window
+$script:PgStats.ForeColor = $script:ValueColor
+$script:PgStats.Location = [System.Drawing.Point]::new(8, 176)
+$script:PgStats.Size = [System.Drawing.Size]::new(298, 23)
+$script:PgStats.Text = 'Enter a host (router IP, 8.8.8.8, a website...) and press Start.'
+$g.Controls.Add($script:PgStats)
+$script:PgStats.Anchor = [System.Windows.Forms.AnchorStyles]'Top, Left, Right'
+$pgReportBtn = New-NtButton $g 'Report...' 312 175 84 'Full report of this ping session: loss events, latency statistics, per-minute table and a verdict. Copy, save as text, or save every ping as CSV.'
+$pgReportBtn.Add_Click({ Show-PingReport })
+$script:Pg = @{ Running = $false; Values = New-Object 'System.Collections.Generic.List[double]' }
+$script:PgGraph.Add_Paint({ param($c, $e) try { Show-LiveGraph $c $e.Graphics @(@{ Values = $script:Pg.Values; Color = [System.Drawing.Color]::FromArgb(0, 110, 200); Capacity = 120 }) 20 'ms' } catch { } })
+
+function Stop-ContinuousPing { $script:Pg.Running = $false; $script:Pg.Ended = [datetime]::Now; $script:PgBtn.Text = 'Start'; $script:PgHost.Enabled = $true }
+$script:PgBtn.Add_Click({
+    if ($script:Pg.Running) { Stop-ContinuousPing; return }
+    $h = $script:PgHost.Text.Trim()
+    if (-not $h) { return }
+    try { $ip = [WdNetProbe]::Resolve($h) } catch { $script:PgStats.Text = "Cannot resolve '$h': $($_.Exception.GetBaseException().Message)"; return }
+    $script:Pg = @{
+        Running = $true; Ip = $ip; Host = $h; Task = $null; LastSend = [datetime]::MinValue
+        Interval = @(0.5, 1, 2, 5)[$script:PgInterval.SelectedIndex]
+        Values = New-Object 'System.Collections.Generic.List[double]'
+        Sent = 0; Recv = 0; Min = [double]::MaxValue; Max = 0.0; Sum = 0.0; JitSum = 0.0; JitN = 0; Prev = $null; Last = ''
+        Started = [datetime]::Now; Ended = $null
+        Log = New-Object 'System.Collections.Generic.List[object]'      # every ping, for the report
+    }
+    $script:PgBtn.Text = 'Stop'
+    $script:PgHost.Enabled = $false
+    $script:PgStats.Text = "Pinging $h [$ip]..."
+    $script:NtTimer.Start()
+})
+
+function Update-ContinuousPing {
+    $p = $script:Pg
+    if (-not $p.Running) { return }
+    if ($p.Task -and $p.Task.IsCompleted) {
+        $r = $p.Task.Result
+        $p.Task = $null
+        $p.Sent++
+        if ($p.Log.Count -lt 200000) {
+            $p.Log.Add([pscustomobject]@{ Time = $p.SentAt; Seq = $p.Sent; Ok = ($r.Status -eq 'Success'); Status = $r.Status; Ms = [double]$r.Ms })
+        }
+        if ($r.Status -eq 'Success') {
+            $ms = [double]$r.Ms
+            $p.Recv++; $p.Sum += $ms
+            if ($ms -lt $p.Min) { $p.Min = $ms }
+            if ($ms -gt $p.Max) { $p.Max = $ms }
+            if ($null -ne $p.Prev) { $p.JitSum += [math]::Abs($ms - $p.Prev); $p.JitN++ }
+            $p.Prev = $ms
+            $p.Values.Add($ms); $p.Last = "$ms ms"
+        } else {
+            $p.Values.Add([double]::NaN); $p.Last = $r.Status
+        }
+        while ($p.Values.Count -gt 120) { $p.Values.RemoveAt(0) }
+        $loss = 100.0 * ($p.Sent - $p.Recv) / $p.Sent
+        $avg = if ($p.Recv) { $p.Sum / $p.Recv } else { 0 }
+        $jit = if ($p.JitN) { $p.JitSum / $p.JitN } else { 0 }
+        $script:PgStats.Text = if ($p.Recv) {
+            Format-Inv 'Last {0} | Sent {1}, lost {2} ({3:0.#}%) | min/avg/max {4:0}/{5:0}/{6:0} ms | jitter {7:0.0} ms' @($p.Last, $p.Sent, ($p.Sent - $p.Recv), $loss, $p.Min, $avg, $p.Max, $jit)
+        } else { "Last $($p.Last) | Sent $($p.Sent), no replies (100% loss)" }
+        $script:PgGraph.Invalidate()
+    }
+    if (-not $p.Task -and ([datetime]::Now - $p.LastSend).TotalSeconds -ge $p.Interval) {
+        $p.LastSend = [datetime]::Now
+        $p.SentAt = $p.LastSend
+        $p.Task = [WdNetProbe]::Probe($p.Ip, 128, 2000)
+    }
+}
+
+function Format-Span([TimeSpan]$T) {
+    if ($T.TotalHours -ge 1) { return '{0}h {1:00}m {2:00}s' -f [int][math]::Floor($T.TotalHours), $T.Minutes, $T.Seconds }
+    if ($T.TotalMinutes -ge 1) { return '{0}m {1:00}s' -f $T.Minutes, $T.Seconds }
+    return Format-Inv '{0:0.0}s' $T.TotalSeconds
+}
+
+# Full text report of a continuous ping session
+function Get-PingReport($P) {
+    $log = $P.Log.ToArray()     # @() on a generic List fails in PowerShell 5.1
+    $sb = New-Object System.Text.StringBuilder
+    $line = { param($t) [void]$sb.AppendLine($t) }
+    $kv = { param($k, $v) [void]$sb.AppendLine(('  {0,-22} {1}' -f ($k + ':'), $v)) }
+    & $line ('CONTINUOUS PING REPORT - {0} {1}' -f $script:ToolName, $script:ToolVersion)
+    & $line ('=' * 64)
+    if ($log.Count -eq 0) { & $line 'No pings recorded yet. Press Start first.'; return $sb.ToString() }
+
+    $ok   = @($log | Where-Object Ok)
+    $ms   = @($ok | ForEach-Object { $_.Ms } | Sort-Object)
+    $end  = if ($P.Ended) { $P.Ended } else { [datetime]::Now }
+    $sent = $log.Count; $recv = $ok.Count; $lost = $sent - $recv
+    $loss = 100.0 * $lost / $sent
+
+    & $line ''
+    & $line '[Session]'
+    & $kv 'Target' "$($P.Host) [$($P.Ip)]"
+    & $kv 'Computer' $env:COMPUTERNAME
+    & $kv 'Started' $P.Started.ToString('yyyy-MM-dd HH:mm:ss')
+    & $kv 'Ended' $(if ($P.Ended) { $P.Ended.ToString('yyyy-MM-dd HH:mm:ss') } else { $end.ToString('yyyy-MM-dd HH:mm:ss') + ' (still running)' })
+    & $kv 'Duration' (Format-Span ($end - $P.Started))
+    & $kv 'Interval' (Format-Inv '{0} s, timeout 2 s' $P.Interval)
+
+    & $line ''
+    & $line '[Packets]'
+    & $kv 'Sent' $sent
+    & $kv 'Received' $recv
+    & $kv 'Lost' (Format-Inv '{0} ({1:0.##}%)' @($lost, $loss))
+
+    $avg = 0; $jit = 0; $med = 0; $p95 = 0; $sd = 0
+    if ($ms.Count) {
+        $avg = ($ms | Measure-Object -Average).Average
+        $med = $ms[[int][math]::Floor(($ms.Count - 1) * 0.5)]
+        $p95 = $ms[[int][math]::Floor(($ms.Count - 1) * 0.95)]
+        $sd  = [math]::Sqrt((($ms | ForEach-Object { ($_ - $avg) * ($_ - $avg) }) | Measure-Object -Sum).Sum / $ms.Count)
+        $seqMs = @($ok | ForEach-Object { $_.Ms })
+        if ($seqMs.Count -gt 1) { $d = 0.0; for ($i = 1; $i -lt $seqMs.Count; $i++) { $d += [math]::Abs($seqMs[$i] - $seqMs[$i - 1]) }; $jit = $d / ($seqMs.Count - 1) }
+        & $line ''
+        & $line '[Latency]'
+        & $kv 'Minimum' (Format-Inv '{0:0} ms' $ms[0])
+        & $kv 'Average' (Format-Inv '{0:0.0} ms' $avg)
+        & $kv 'Median' (Format-Inv '{0:0} ms' $med)
+        & $kv '95th percentile' (Format-Inv '{0:0} ms' $p95)
+        & $kv 'Maximum' (Format-Inv '{0:0} ms' $ms[-1])
+        & $kv 'Jitter (avg change)' (Format-Inv '{0:0.0} ms' $jit)
+        & $kv 'Std deviation' (Format-Inv '{0:0.0} ms' $sd)
+
+        & $line ''
+        & $line '[Latency distribution]'
+        $buckets = @(@(0, 20, '< 20 ms'), @(20, 50, '20 - 50 ms'), @(50, 100, '50 - 100 ms'), @(100, 200, '100 - 200 ms'), @(200, 500, '200 - 500 ms'), @(500, 1e9, '> 500 ms'))
+        foreach ($b in $buckets) {
+            $n = @($ms | Where-Object { $_ -ge $b[0] -and $_ -lt $b[1] }).Count
+            $pc = 100.0 * $n / $ms.Count
+            & $line (Format-Inv '  {0,-13} {1,6}  {2,5:0.0}%  {3}' @($b[2], $n, $pc, ('#' * [int][math]::Round($pc / 2.5))))
+        }
+    }
+
+    # Outages = runs of consecutive lost pings
+    $outages = New-Object System.Collections.Generic.List[object]
+    $run = $null
+    foreach ($e in $log) {
+        if (-not $e.Ok) { if (-not $run) { $run = @{ Start = $e.Time; Count = 0; Last = $e.Time; Status = $e.Status } }; $run.Count++; $run.Last = $e.Time }
+        elseif ($run) { $outages.Add($run); $run = $null }
+    }
+    if ($run) { $outages.Add($run) }
+    & $line ''
+    & $line ('[Packet loss events] {0}' -f $(if ($outages.Count) { "$($outages.Count) event(s)" } else { 'none' }))
+    if ($outages.Count) {
+        $longest = ($outages | Sort-Object { $_.Count } -Descending | Select-Object -First 1)
+        & $kv 'Longest' ('{0} lost in a row from {1:HH:mm:ss}' -f $longest.Count, $longest.Start)
+        foreach ($o in @($outages | Select-Object -First 50)) {
+            $dur = ($o.Last - $o.Start).TotalSeconds + $P.Interval
+            & $line (Format-Inv '  {0:HH:mm:ss}  {1,4} lost  (~{2:0.#} s)  {3}' @($o.Start, $o.Count, $dur, $o.Status))
+        }
+        if ($outages.Count -gt 50) { & $line "  ... and $($outages.Count - 50) more (see the CSV log)" }
+    }
+
+    # High-latency spikes: more than twice the median and over 100 ms
+    if ($ms.Count) {
+        $spikeLimit = [math]::Max(100, 2 * $med)
+        $spikes = @($ok | Where-Object { $_.Ms -gt $spikeLimit })
+        & $line ''
+        & $line (Format-Inv '[Latency spikes] {0} ping(s) over {1:0} ms' @($spikes.Count, $spikeLimit))
+        foreach ($s in @($spikes | Sort-Object Ms -Descending | Select-Object -First 10)) { & $line (Format-Inv '  {0:HH:mm:ss}  {1:0} ms' @($s.Time, $s.Ms)) }
+    }
+
+    # Per-minute breakdown
+    & $line ''
+    & $line '[Per minute]'
+    & $line '  Time    Sent  Lost  Loss%   Avg ms  Max ms'
+    $groups = $log | Group-Object { $_.Time.ToString('HH:mm') }
+    foreach ($g in @($groups | Select-Object -Last 120)) {
+        $gOk = @($g.Group | Where-Object Ok)
+        $gLost = $g.Count - $gOk.Count
+        $gAvg = if ($gOk.Count) { Format-Inv '{0:0}' ($gOk | Measure-Object Ms -Average).Average } else { '-' }
+        $gMax = if ($gOk.Count) { Format-Inv '{0:0}' ($gOk | Measure-Object Ms -Maximum).Maximum } else { '-' }
+        $flag = if ($gLost) { '  <- loss' } else { '' }
+        & $line (Format-Inv '  {0}  {1,5} {2,5} {3,6:0.#}  {4,7} {5,7}{6}' @($g.Name, $g.Count, $gLost, (100.0 * $gLost / $g.Count), $gAvg, $gMax, $flag))
+    }
+    if (@($groups).Count -gt 120) { & $line '  (last 120 minutes shown; the CSV log has every ping)' }
+
+    # Verdict
+    $issues = @()
+    if ($loss -ge 5) { $issues += Format-Inv 'heavy packet loss ({0:0.#}%)' $loss } elseif ($loss -ge 1) { $issues += Format-Inv 'some packet loss ({0:0.#}%)' $loss }
+    if ($ms.Count -and $avg -gt 150) { $issues += Format-Inv 'high latency (avg {0:0} ms)' $avg } elseif ($ms.Count -and $avg -gt 80) { $issues += Format-Inv 'raised latency (avg {0:0} ms)' $avg }
+    if ($jit -gt 30) { $issues += Format-Inv 'unstable latency (jitter {0:0} ms)' $jit } elseif ($jit -gt 15) { $issues += Format-Inv 'some jitter ({0:0} ms)' $jit }
+    $verdict = if ($recv -eq 0) { 'NO CONNECTION - the host never answered' }
+               elseif (-not $issues) { 'GOOD - stable connection, no significant loss or delay' }
+               elseif ($loss -ge 5 -or $avg -gt 150 -or $jit -gt 30) { 'POOR - ' + ($issues -join ', ') }
+               else { 'FAIR - ' + ($issues -join ', ') }
+    & $line ''
+    & $line '[Verdict]'
+    & $line "  $verdict"
+    & $line '  (Good for calls/gaming: loss < 1%, latency < 80 ms, jitter < 15 ms)'
+    return $sb.ToString()
+}
+
+function Get-PingCsv($P) {
+    $rows = @($P.Log.ToArray() | ForEach-Object {
+        [pscustomobject]@{ Time = $_.Time.ToString('yyyy-MM-dd HH:mm:ss.fff'); Seq = $_.Seq; Host = $P.Host; IP = $P.Ip; Status = $_.Status; LatencyMs = $(if ($_.Ok) { $_.Ms } else { '' }) }
+    })
+    return ($rows | ConvertTo-Csv -NoTypeInformation) -join "`r`n"
+}
+
+function Show-PingReport {
+    $p = $script:Pg
+    if (-not $p.Log -or $p.Log.Count -eq 0) {
+        [void][System.Windows.Forms.MessageBox]::Show('No pings recorded yet. Press Start, let it run, then open the report.', $script:ToolShortName)
+        return
+    }
+    $text = Get-PingReport $p
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Continuous Ping Report - $($p.Host)"
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.ClientSize = [System.Drawing.Size]::new(640, 560)
+    $dlg.MinimizeBox = $false
+    $dlg.ShowIcon = $false
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Multiline = $true; $box.ReadOnly = $true; $box.WordWrap = $false
+    $box.ScrollBars = [System.Windows.Forms.ScrollBars]::Both
+    $box.BackColor = [System.Drawing.Color]::White
+    $box.Font = [System.Drawing.Font]::new('Consolas', [single]9)
+    $box.Location = [System.Drawing.Point]::new(8, 8)
+    $box.Size = [System.Drawing.Size]::new(624, 506)
+    $box.Anchor = [System.Windows.Forms.AnchorStyles]'Top, Bottom, Left, Right'
+    $box.Text = $text
+    $dlg.Controls.Add($box)
+    $mk = {
+        param($t, $x, $w)
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text = $t; $b.Location = [System.Drawing.Point]::new($x, 524); $b.Size = [System.Drawing.Size]::new($w, 28)
+        $b.Anchor = [System.Windows.Forms.AnchorStyles]'Bottom, Left'
+        $dlg.Controls.Add($b); $b
+    }
+    $bRefresh = & $mk 'Refresh' 8 80
+    $bCopy = & $mk 'Copy' 94 80
+    $bSave = & $mk 'Save report...' 180 110
+    $bCsv  = & $mk 'Save CSV log...' 296 116
+    $bClose = & $mk 'Close' 552 80
+    $bClose.Anchor = [System.Windows.Forms.AnchorStyles]'Bottom, Right'
+    $script:Tips.SetToolTip($bCsv, 'Every ping with time, status and latency - opens in Excel.')
+    # Handlers use script variables (not closures) so they can still call this script's functions
+    $script:PrBox = $box; $script:PrDlg = $dlg
+    $script:PrStamp = '{0}-ping-{1}-{2:yyyyMMdd-HHmm}' -f $env:COMPUTERNAME, ($p.Host -replace '[^\w\.-]', '_'), $p.Started
+    $bRefresh.Add_Click({ $script:PrBox.Text = Get-PingReport $script:Pg })
+    $bCopy.Add_Click({ try { [System.Windows.Forms.Clipboard]::SetText($script:PrBox.Text) } catch { } })
+    $bSave.Add_Click({
+        $sfd = New-Object System.Windows.Forms.SaveFileDialog
+        $sfd.Filter = 'Text file (*.txt)|*.txt'; $sfd.FileName = "$($script:PrStamp).txt"
+        if ($sfd.ShowDialog() -eq 'OK') {
+            try { [IO.File]::WriteAllText($sfd.FileName, $script:PrBox.Text, [Text.Encoding]::UTF8) }
+            catch { [void][System.Windows.Forms.MessageBox]::Show("Could not save: $($_.Exception.Message)", $script:ToolShortName) }
+        }
+    })
+    $bCsv.Add_Click({
+        $sfd = New-Object System.Windows.Forms.SaveFileDialog
+        $sfd.Filter = 'CSV file (*.csv)|*.csv'; $sfd.FileName = "$($script:PrStamp).csv"
+        if ($sfd.ShowDialog() -eq 'OK') {
+            try { [IO.File]::WriteAllText($sfd.FileName, (Get-PingCsv $script:Pg), [Text.Encoding]::UTF8) }
+            catch { [void][System.Windows.Forms.MessageBox]::Show("Could not save: $($_.Exception.Message)", $script:ToolShortName) }
+        }
+    })
+    $bClose.Add_Click({ $script:PrDlg.Close() })
+    $dlg.CancelButton = $bClose
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
+# ---------- Live traceroute (MTR style) ----------
+$g = New-Group $page 'Live Traceroute (keeps probing every hop)' 6 232 404 358
+$null = New-NtLabel $g 'Host' 4 20 36
+$script:TrHost = New-Object System.Windows.Forms.TextBox
+$script:TrHost.Text = 'google.com'
+$script:TrHost.Location = [System.Drawing.Point]::new(44, 21)
+$script:TrHost.Size = [System.Drawing.Size]::new(262, 23)
+$g.Controls.Add($script:TrHost)
+$script:TrBtn = New-NtButton $g 'Start' 312 20 84 'Finds every router on the way to the host, then keeps probing each one. Loss that starts at a hop and continues to the end shows where the problem is.'
+$script:TrList = New-Object System.Windows.Forms.ListView
+$script:TrList.View = [System.Windows.Forms.View]::Details
+$script:TrList.FullRowSelect = $true
+$script:TrList.ShowItemToolTips = $true
+$script:TrList.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Nonclickable
+$script:TrList.ForeColor = $script:ValueColor
+$script:TrList.Location = [System.Drawing.Point]::new(8, 50)
+$script:TrList.Size = [System.Drawing.Size]::new(388, 190)
+foreach ($col in @(@('#', 26), @('Host', 126), @('Loss', 44), @('Sent', 38), @('Last', 38), @('Avg', 38), @('Best', 36), @('Worst', 40))) { [void]$script:TrList.Columns.Add($col[0], $col[1]) }
+$g.Controls.Add($script:TrList)
+$script:TrGraph = New-NtGraph $g 246 84
+$script:TrStatus = New-Object System.Windows.Forms.Label
+$script:TrStatus.ForeColor = [System.Drawing.Color]::Gray
+$script:TrStatus.Location = [System.Drawing.Point]::new(8, 332)
+$script:TrStatus.Size = [System.Drawing.Size]::new(388, 20)
+$script:TrStatus.AutoEllipsis = $true
+$script:TrStatus.Text = 'Bars = average latency per hop (green = no loss, orange = some loss, red = heavy loss).'
+$g.Controls.Add($script:TrStatus)
+$script:Tr = @{ Running = $false; Hops = @{} ; MaxHop = 0 }
+
+# Bar per hop: height = average ms, colour = loss
+$script:TrGraph.Add_Paint({
+    param($c, $e)
+    try {
+        $gx = $e.Graphics
+        $w = $c.ClientSize.Width; $h = $c.ClientSize.Height
+        $n = $script:Tr.MaxHop
+        if ($n -lt 1) { return }
+        $avgs = @(for ($i = 1; $i -le $n; $i++) { $hp = $script:Tr.Hops[$i]; if ($hp -and $hp.Recv) { $hp.Sum / $hp.Recv } else { 0 } })
+        $max = [math]::Max(20, [math]::Ceiling((($avgs | Measure-Object -Maximum).Maximum) * 1.15))
+        $font = [System.Drawing.Font]::new('Segoe UI', [single]7.5)
+        $gx.DrawString("$max ms", $font, [System.Drawing.Brushes]::Gray, 2, 1)
+        $slot = ($w - 4) / $n
+        for ($i = 1; $i -le $n; $i++) {
+            $hp = $script:Tr.Hops[$i]
+            $x = [int](2 + ($i - 1) * $slot)
+            $bw = [int][math]::Max(3, $slot - 4)
+            $gx.DrawString("$i", $font, [System.Drawing.Brushes]::DimGray, $x + $bw / 2 - 4, $h - 13)
+            if (-not $hp -or -not $hp.Sent) { continue }
+            $loss = 100.0 * ($hp.Sent - $hp.Recv) / $hp.Sent
+            $col = if ($loss -ge 20) { [System.Drawing.Color]::FromArgb(210, 50, 50) } elseif ($loss -gt 0) { [System.Drawing.Color]::FromArgb(235, 160, 0) } else { [System.Drawing.Color]::FromArgb(50, 170, 80) }
+            $bh = [int](($avgs[$i - 1] / $max) * ($h - 28))
+            if ($hp.Recv -eq 0) { $bh = $h - 28 }      # no replies at all: full red bar
+            $br = New-Object System.Drawing.SolidBrush $col
+            $gx.FillRectangle($br, $x, $h - 15 - $bh, $bw, [math]::Max(2, $bh))
+            $br.Dispose()
+        }
+        $font.Dispose()
+    } catch { }
+})
+
+function Stop-LiveTrace { $script:Tr.Running = $false; $script:TrBtn.Text = 'Start'; $script:TrHost.Enabled = $true }
+$script:TrBtn.Add_Click({
+    if ($script:Tr.Running) { Stop-LiveTrace; $script:TrStatus.Text = 'Stopped.'; return }
+    $h = $script:TrHost.Text.Trim()
+    if (-not $h) { return }
+    try { $ip = [WdNetProbe]::Resolve($h) } catch { $script:TrStatus.Text = "Cannot resolve '$h': $($_.Exception.GetBaseException().Message)"; return }
+    $script:Tr = @{ Running = $true; Ip = $ip; Host = $h; Hops = @{}; MaxHop = 30; Found = $false; Pending = New-Object System.Collections.ArrayList; LastRound = [datetime]::MinValue; LastDraw = [datetime]::MinValue; Rounds = 0 }
+    $script:TrList.Items.Clear()
+    $script:TrBtn.Text = 'Stop'
+    $script:TrHost.Enabled = $false
+    $script:TrStatus.Text = "Finding the route to $h [$ip]..."
+    $script:NtTimer.Start()
+})
+
+function Update-LiveTrace {
+    $t = $script:Tr
+    if (-not $t.Running) { return }
+    foreach ($pd in @($t.Pending)) {
+        if (-not $pd.Task.IsCompleted) { continue }
+        [void]$t.Pending.Remove($pd)
+        $r = $pd.Task.Result
+        $n = $r.Ttl
+        if ($n -gt $t.MaxHop) { continue }
+        if (-not $t.Hops.ContainsKey($n)) { $t.Hops[$n] = @{ Sent = 0; Recv = 0; Sum = 0.0; Best = [double]::MaxValue; Worst = 0.0; Last = '*'; Addr = ''; Name = ''; DnsTask = $null } }
+        $hp = $t.Hops[$n]
+        $hp.Sent++
+        if ($r.Status -eq 'Success' -or $r.Status -eq 'TtlExpired') {
+            $ms = [double]$r.Ms
+            $hp.Recv++; $hp.Sum += $ms; $hp.Last = "$([math]::Round($ms))"
+            if ($ms -lt $hp.Best) { $hp.Best = $ms }
+            if ($ms -gt $hp.Worst) { $hp.Worst = $ms }
+            if ($r.Address -and $r.Address -ne $hp.Addr) { $hp.Addr = $r.Address; $hp.Name = ''; $hp.DnsTask = [WdNetProbe]::ReverseDns($r.Address) }
+            if ($r.Status -eq 'Success' -and $n -lt $t.MaxHop) {
+                # Destination reached at this hop: drop the hops beyond it
+                $t.MaxHop = $n; $t.Found = $true
+                foreach ($k in @($t.Hops.Keys)) { if ($k -gt $n) { $t.Hops.Remove($k) } }
+            }
+            if ($r.Status -eq 'Success') { $t.Found = $true }
+        } else { $hp.Last = '*' }
+        if ($hp.DnsTask -and $hp.DnsTask.IsCompleted) { $hp.Name = $hp.DnsTask.Result; $hp.DnsTask = $null }
+    }
+    foreach ($hp in $t.Hops.Values) { if ($hp.DnsTask -and $hp.DnsTask.IsCompleted) { $hp.Name = $hp.DnsTask.Result; $hp.DnsTask = $null } }
+
+    # New round once the previous one has finished (at most once a second)
+    if ($t.Pending.Count -eq 0 -and ([datetime]::Now - $t.LastRound).TotalSeconds -ge 1) {
+        if ($t.Rounds -ge 1 -and -not $t.Found) {
+            # Destination never answered: trim trailing silent hops so the list stays readable
+            $last = 0; foreach ($k in $t.Hops.Keys) { if ($t.Hops[$k].Recv -gt 0 -and $k -gt $last) { $last = $k } }
+            $t.MaxHop = [math]::Min(30, $last + 2)
+            foreach ($k in @($t.Hops.Keys)) { if ($k -gt $t.MaxHop) { $t.Hops.Remove($k) } }
+        }
+        $t.Rounds++
+        $t.LastRound = [datetime]::Now
+        for ($i = 1; $i -le $t.MaxHop; $i++) { [void]$t.Pending.Add(@{ Task = [WdNetProbe]::Probe($t.Ip, $i, 2000) }) }
+    }
+
+    if (([datetime]::Now - $t.LastDraw).TotalMilliseconds -ge 500) {
+        $t.LastDraw = [datetime]::Now
+        $lv = $script:TrList
+        $lv.BeginUpdate()
+        while ($lv.Items.Count -gt $t.MaxHop) { $lv.Items.RemoveAt($lv.Items.Count - 1) }
+        for ($i = 1; $i -le $t.MaxHop; $i++) {
+            $hp = $t.Hops[$i]
+            $vals = if ($hp -and $hp.Sent) {
+                $loss = 100.0 * ($hp.Sent - $hp.Recv) / $hp.Sent
+                $hostTxt = if ($hp.Name) { $hp.Name } elseif ($hp.Addr) { $hp.Addr } else { '* (no reply)' }
+                @("$i", $hostTxt, ('{0:0}%' -f $loss), "$($hp.Sent)", $hp.Last,
+                  $(if ($hp.Recv) { '{0:0}' -f ($hp.Sum / $hp.Recv) } else { '-' }),
+                  $(if ($hp.Recv) { '{0:0}' -f $hp.Best } else { '-' }),
+                  $(if ($hp.Recv) { '{0:0}' -f $hp.Worst } else { '-' }))
+            } else { @("$i", '...', '', '', '', '', '', '') }
+            if ($i -le $lv.Items.Count) {
+                $item = $lv.Items[$i - 1]
+                for ($c = 0; $c -lt $vals.Count; $c++) { if ($item.SubItems[$c].Text -ne $vals[$c]) { $item.SubItems[$c].Text = $vals[$c] } }
+            } else { $item = $lv.Items.Add([System.Windows.Forms.ListViewItem]::new([string[]]$vals)) }
+            if ($hp) { $item.ToolTipText = "Hop $i`r`n$($hp.Name)`r`n$($hp.Addr)" }
+            $item.ForeColor = if ($hp -and $hp.Sent -and $hp.Recv -lt $hp.Sent) { [System.Drawing.Color]::FromArgb(190, 30, 30) } else { $script:ValueColor }
+        }
+        $lv.EndUpdate()
+        $state = if ($t.Found) { "reached in $($t.MaxHop) hops" } else { 'destination not answering yet' }
+        $script:TrStatus.Text = "$($t.Host) [$($t.Ip)]: $state, round $($t.Rounds). Loss only at a middle hop is usually harmless (router ignores probes)."
+        $script:TrGraph.Invalidate()
+    }
+}
+
+# ---------- Speed test ----------
+$g = New-Group $page 'Speed Test' 6 596 404 262
+$null = New-NtLabel $g 'Download' 4 20 80
+$script:SpDown = New-Object System.Windows.Forms.TextBox
+$script:SpDown.Text = 'https://speed.cloudflare.com/__down?bytes={bytes}'
+$script:SpDown.Location = [System.Drawing.Point]::new(88, 21)
+$script:SpDown.Size = [System.Drawing.Size]::new(308, 23)
+$g.Controls.Add($script:SpDown)
+$script:Tips.SetToolTip($script:SpDown, 'Any large file URL works (e.g. your ISP''s test file). {bytes} is replaced by the size to download.')
+$null = New-NtLabel $g 'Upload' 4 48 80
+$script:SpUp = New-Object System.Windows.Forms.TextBox
+$script:SpUp.Text = 'https://speed.cloudflare.com/__up'
+$script:SpUp.Location = [System.Drawing.Point]::new(88, 49)
+$script:SpUp.Size = [System.Drawing.Size]::new(218, 23)
+$g.Controls.Add($script:SpUp)
+$script:Tips.SetToolTip($script:SpUp, 'Server that accepts an HTTP POST of random data. Leave empty to skip the upload test.')
+$script:SpBtn = New-NtButton $g 'Start' 312 48 84 'Measures latency, then downloads for 10 s and uploads for 10 s. Uses about 100 - 1000 MB of data depending on your speed.'
+$script:SpGraph = New-NtGraph $g 78 110
+$script:SpResult = @{}
+$x = 8
+foreach ($k in @('Ping', 'Download', 'Upload')) {
+    $null = New-NtLabel $g $(switch ($k) { 'Download' { 'Down' } 'Upload' { 'Up' } default { $k } }) $x 196 54
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.ReadOnly = $true
+    $box.BackColor = [System.Drawing.SystemColors]::Window
+    $box.ForeColor = $script:ValueColor
+    $box.TextAlign = [System.Windows.Forms.HorizontalAlignment]::Center
+    $box.Font = [System.Drawing.Font]::new('Segoe UI', [single]9.5, [System.Drawing.FontStyle]::Bold)
+    $box.Location = [System.Drawing.Point]::new($x + 56, 196)
+    $box.Size = [System.Drawing.Size]::new(70, 23)
+    $g.Controls.Add($box)
+    $script:SpResult[$k] = $box
+    $x += 130
+}
+$script:SpResult['Download'].ForeColor = [System.Drawing.Color]::FromArgb(0, 110, 200)
+$script:SpResult['Upload'].ForeColor = [System.Drawing.Color]::FromArgb(140, 60, 180)
+$script:SpStatus = New-Object System.Windows.Forms.Label
+$script:SpStatus.ForeColor = [System.Drawing.Color]::Gray
+$script:SpStatus.Location = [System.Drawing.Point]::new(8, 226)
+$script:SpStatus.Size = [System.Drawing.Size]::new(388, 30)
+$script:SpStatus.Text = 'Blue = download, purple = upload (Mbps). Default server: Cloudflare. Close other downloads first for a fair result.'
+$g.Controls.Add($script:SpStatus)
+$script:Sp = @{ Watching = $false; Down = New-Object 'System.Collections.Generic.List[double]'; Up = New-Object 'System.Collections.Generic.List[double]' }
+$script:SpGraph.Add_Paint({
+    param($c, $e)
+    try {
+        Show-LiveGraph $c $e.Graphics @(
+            @{ Values = $script:Sp.Down; Color = [System.Drawing.Color]::FromArgb(0, 110, 200); Capacity = 40; Offset = 0 },
+            @{ Values = $script:Sp.Up;   Color = [System.Drawing.Color]::FromArgb(140, 60, 180); Capacity = 40; Offset = $script:Sp.Down.Count }) 10 'Mbps'
+    } catch { }
+})
+$script:SpBtn.Add_Click({
+    if ([WdSpeedTest]::Running) { [WdSpeedTest]::Stop(); $script:SpStatus.Text = 'Stopping...'; return }
+    $down = $script:SpDown.Text.Trim()
+    if (-not $down) { return }
+    $script:Sp = @{ Watching = $true; Phase = ''; LastBytes = 0; LastT = [datetime]::Now; Down = New-Object 'System.Collections.Generic.List[double]'; Up = New-Object 'System.Collections.Generic.List[double]' }
+    foreach ($b in $script:SpResult.Values) { $b.Text = '' }
+    [WdSpeedTest]::Start($down, $script:SpUp.Text.Trim(), 10)
+    $script:SpBtn.Text = 'Stop'
+    $script:SpStatus.Text = 'Measuring latency...'
+    $script:NtTimer.Start()
+})
+
+function Update-SpeedTest {
+    $s = $script:Sp
+    if (-not $s.Watching) { return }
+    $phase = [WdSpeedTest]::Phase
+    if ($phase -ne $s.Phase) { $s.Phase = $phase; $s.LastBytes = 0; $s.LastT = [datetime]::Now; $s.First = $true }
+    if ([WdSpeedTest]::LatencyMs -gt 0) { $script:SpResult['Ping'].Text = Format-Inv '{0:0} ms' ([WdSpeedTest]::LatencyMs) }
+    if ($phase -eq 'Download' -or $phase -eq 'Upload') {
+        $dt = ([datetime]::Now - $s.LastT).TotalSeconds
+        if ($dt -ge 0.5) {
+            $b = [WdSpeedTest]::Bytes
+            $mbps = [math]::Max(0, ($b - $s.LastBytes) * 8 / $dt / 1e6)
+            $s.LastBytes = $b; $s.LastT = [datetime]::Now
+            if ($s.First) { $s.First = $false; return }      # first half-second is a start-up burst
+            if ($phase -eq 'Download') { $s.Down.Add($mbps) } else { $s.Up.Add($mbps) }
+            $script:SpResult[$phase].Text = Format-Inv '{0:0.0}' $mbps
+            $script:SpStatus.Text = Format-Inv '{0}: {1:0.0} Mbps now, {2:0} s of 10' @($phase, $mbps, [WdSpeedTest]::PhaseSeconds)
+            $script:SpGraph.Invalidate()
+        }
+    }
+    if (-not [WdSpeedTest]::Running) {
+        $s.Watching = $false
+        $script:SpBtn.Text = 'Start'
+        if ([WdSpeedTest]::DownMbps -gt 0) { $script:SpResult['Download'].Text = Format-Inv '{0:0.0} Mbps' ([WdSpeedTest]::DownMbps) }
+        if ([WdSpeedTest]::UpMbps -gt 0) { $script:SpResult['Upload'].Text = Format-Inv '{0:0.0} Mbps' ([WdSpeedTest]::UpMbps) }
+        elseif (-not $script:SpUp.Text.Trim()) { $script:SpResult['Upload'].Text = 'skipped' }
+        $script:SpStatus.Text = if ([WdSpeedTest]::Error) { 'Error: ' + [WdSpeedTest]::Error }
+            elseif ($phase -eq 'Stopped') { 'Stopped.' }
+            else { Format-Inv 'Done: ping {0:0} ms, download {1:0.0} Mbps, upload {2:0.0} Mbps (average, first second skipped).' @([WdSpeedTest]::LatencyMs, [WdSpeedTest]::DownMbps, [WdSpeedTest]::UpMbps) }
+        $script:SpGraph.Invalidate()
+    }
+}
+
+# ---------- Network reset (repair fixes; each runs elevated via one UAC prompt) ----------
+$g = New-Group $page 'Network Reset (fixes - most need administrator approval)' 6 864 404 292
+$script:NrFixes = [ordered]@{
+    'Flush DNS' = @{
+        Tip = 'Clears the DNS cache and ARP table. Fixes "site not found" after DNS changes. No disconnect.'
+        Confirm = 'Clear the DNS cache and ARP table?'
+        Reboot = $false
+        Body = @'
+"> ipconfig /flushdns"; ipconfig /flushdns
+"> arp -d *"; arp -d * 2>&1
+"Done."
+'@ }
+    'Renew IP' = @{
+        Tip = 'Releases and renews the DHCP address on all adapters, then flushes DNS. Disconnects for a few seconds.'
+        Confirm = 'Release and renew the IP address? The network will drop for a few seconds.'
+        Reboot = $false
+        Body = @'
+"> ipconfig /release"; ipconfig /release | Select-String 'Adapter|IPv4|error|cannot' | ForEach-Object { "  $_" }
+"> ipconfig /renew";   ipconfig /renew   | Select-String 'Adapter|IPv4|Gateway|error|cannot' | ForEach-Object { "  $_" }
+"> ipconfig /flushdns"; ipconfig /flushdns
+"Done."
+'@ }
+    'Restart Adapter' = @{
+        Tip = 'Disables and re-enables the adapter(s) used for the internet (the ones with a gateway). Disconnects for ~10 seconds.'
+        Confirm = 'Restart the internet network adapter(s)? The network will drop for about 10 seconds.'
+        Reboot = $false
+        Body = @'
+$names = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | ForEach-Object { $_.InterfaceAlias })
+if (-not $names) { "No connected adapter with a gateway found."; return }
+foreach ($n in $names) { "> Restart-NetAdapter '$n'"; Restart-NetAdapter -Name $n -Confirm:$false; "  restarted" }
+Start-Sleep 8
+Get-NetAdapter -Name $names | ForEach-Object { "  {0}: {1}" -f $_.Name, $_.Status }
+"Done."
+'@ }
+    'Reset Proxy' = @{
+        Tip = 'Turns off the manual proxy for this user and resets the WinHTTP (system) proxy. Fixes "no internet" caused by a leftover or malware proxy.'
+        Confirm = "Turn off this user's manual proxy and reset the system (WinHTTP) proxy?`r`n`r`nOnly do this if the PC is not meant to use a company proxy."
+        Reboot = $false
+        UserPart = $true
+        Body = @'
+"> netsh winhttp show proxy"; netsh winhttp show proxy | Where-Object { $_.Trim() } | ForEach-Object { "  $_" }
+"> netsh winhttp reset proxy"; netsh winhttp reset proxy | Where-Object { $_.Trim() } | ForEach-Object { "  $_" }
+"Done."
+'@ }
+    'Reset Winsock' = @{
+        Tip = 'Resets the Winsock catalog (netsh winsock reset). Fixes broken sockets left by VPNs, antivirus or malware. Needs a restart.'
+        Confirm = 'Reset Winsock? Some VPN or security software may need to be reinstalled afterwards. A restart is needed.'
+        Reboot = $true
+        Body = @'
+"> netsh winsock reset"; netsh winsock reset | Where-Object { $_.Trim() } | ForEach-Object { "  $_" }
+"Restart the PC to finish."
+'@ }
+    'Reset TCP/IP' = @{
+        Tip = 'Resets the TCP/IP stack for IPv4 and IPv6 (netsh int ip reset). Static IP settings are kept by Windows but check them afterwards. Needs a restart.'
+        Confirm = 'Reset the TCP/IP stack (IPv4 and IPv6)? A restart is needed. If this PC uses a static IP, note its settings first.'
+        Reboot = $true
+        Body = @'
+"> netsh int ip reset";   netsh int ip reset   | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { "  $_" }
+"> netsh int ipv6 reset"; netsh int ipv6 reset | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { "  $_" }
+"Restart the PC to finish."
+'@ }
+    'Full Reset' = @{
+        Tip = 'Everything: flush DNS, release IP, reset Winsock, reset TCP/IP, reset WinHTTP proxy, renew IP. Needs a restart.'
+        Confirm = "Run a FULL network reset?`r`n`r`n- flush DNS and ARP`r`n- release / renew IP`r`n- reset Winsock`r`n- reset TCP/IP (IPv4 + IPv6)`r`n- reset the WinHTTP proxy`r`n`r`nThe network will drop and a restart is needed. VPN software may need reinstalling."
+        Reboot = $true
+        Body = @'
+"> ipconfig /flushdns"; ipconfig /flushdns | Where-Object { $_.Trim() } | ForEach-Object { "  $_" }
+"> arp -d *"; arp -d * 2>&1
+"> ipconfig /release"; ipconfig /release | Out-Null; "  released"
+"> netsh winsock reset"; netsh winsock reset | Where-Object { $_.Trim() } | Select-Object -First 1 | ForEach-Object { "  $_" }
+"> netsh int ip reset"; netsh int ip reset | Where-Object { $_.Trim() } | Select-Object -Last 1 | ForEach-Object { "  $_" }
+"> netsh int ipv6 reset"; netsh int ipv6 reset | Where-Object { $_.Trim() } | Select-Object -Last 1 | ForEach-Object { "  $_" }
+"> netsh winhttp reset proxy"; netsh winhttp reset proxy | Where-Object { $_.Trim() } | ForEach-Object { "  $_" }
+"> ipconfig /renew"; ipconfig /renew | Select-String 'IPv4|Gateway' | ForEach-Object { "  $_" }
+"Restart the PC to finish."
+'@ }
+}
+
+$script:NrButtons = @()
+$i = 0
+foreach ($name in $script:NrFixes.Keys) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $name
+    $b.Location = [System.Drawing.Point]::new(6 + ($i % 4) * 98, 20 + [math]::Floor($i / 4) * 30)
+    $b.Size = [System.Drawing.Size]::new(94, 26)
+    $b.Tag = $name
+    $script:Tips.SetToolTip($b, $script:NrFixes[$name].Tip)
+    $b.Add_Click({ Start-NetFix $this.Tag })
+    $g.Controls.Add($b)
+    $script:NrButtons += $b
+    $i++
+}
+$bWinReset = New-Object System.Windows.Forms.Button
+$bWinReset.Text = 'Windows reset...'
+$bWinReset.Location = [System.Drawing.Point]::new(6 + 3 * 98, 50)
+$bWinReset.Size = [System.Drawing.Size]::new(94, 26)
+$script:Tips.SetToolTip($bWinReset, 'Opens Windows'' own "Network reset" (Settings > Network > Advanced). It also removes and reinstalls every network adapter - the last resort.')
+$bWinReset.Add_Click({ try { Start-Process 'ms-settings:network-advancedsettings' } catch { Start-Process 'ms-settings:network' } })
+$g.Controls.Add($bWinReset)
+
+$script:NrOutput = New-Object System.Windows.Forms.TextBox
+$script:NrOutput.Multiline = $true
+$script:NrOutput.ReadOnly = $true
+$script:NrOutput.ScrollBars = [System.Windows.Forms.ScrollBars]::Both
+$script:NrOutput.WordWrap = $false
+$script:NrOutput.BackColor = [System.Drawing.Color]::White
+$script:NrOutput.Font = [System.Drawing.Font]::new('Consolas', [single]8.5)
+$script:NrOutput.Location = [System.Drawing.Point]::new(6, 84)
+$script:NrOutput.Size = [System.Drawing.Size]::new(392, 168)
+$script:NrOutput.Text = "Try the fixes in order: Flush DNS -> Renew IP -> Restart Adapter -> Reset Proxy -> Reset Winsock / TCP/IP -> Full Reset.`r`nRun the Live Traceroute or Continuous Ping above afterwards to check."
+$g.Controls.Add($script:NrOutput)
+$script:NrStatus = New-Object System.Windows.Forms.Label
+$script:NrStatus.ForeColor = [System.Drawing.Color]::Gray
+$script:NrStatus.Location = [System.Drawing.Point]::new(6, 260)
+$script:NrStatus.Size = [System.Drawing.Size]::new(200, 26)
+$script:NrStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$script:NrStatus.Text = if (Test-IsAdmin) { 'Running as administrator.' } else { 'Windows will ask for admin approval.' }
+$g.Controls.Add($script:NrStatus)
+$script:NrRestart = New-NtButton $g 'Restart PC...' 212 260 96 'Restarts the computer to finish Winsock / TCP/IP resets.'
+$script:NrRestart.Visible = $false
+$script:NrRestart.Add_Click({
+    $a = [System.Windows.Forms.MessageBox]::Show('Restart the computer now? Save your work in other programs first.', $script:ToolShortName,
+        [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($a -eq 'Yes') { & "$env:SystemRoot\System32\shutdown.exe" /r /t 15 /c "WinDoct: restarting to finish the network reset" }
+})
+$nrCopy = New-NtButton $g 'Copy' 312 260 86 'Copies the fix output to the clipboard.'
+$nrCopy.Add_Click({ try { [System.Windows.Forms.Clipboard]::SetText($script:NrOutput.Text) } catch { } })
+
+$script:Nr = $null
+$script:NrTimer = New-Object System.Windows.Forms.Timer
+$script:NrTimer.Interval = 500
+$script:NrTimer.Add_Tick({
+    $r = $script:Nr
+    if (-not $r) { $script:NrTimer.Stop(); return }
+    $txt = if (Test-Path $r.Log) { (Get-Content $r.Log -Raw -ErrorAction SilentlyContinue) } else { '' }
+    $head = ($r.Header -join "`r`n")
+    if ($txt) { $script:NrOutput.Text = $head + "`r`n" + $txt.TrimEnd() }
+    if ($r.Proc.HasExited) {
+        $script:NrTimer.Stop()
+        $script:Nr = $null
+        foreach ($b in $script:NrButtons) { $b.Enabled = $true }
+        if (-not $txt) { $script:NrOutput.Text = $head + "`r`n(no output - the fix may have been blocked)" }
+        $script:NrStatus.Text = "$($r.Name) finished at $(Get-Date -Format 'HH:mm:ss')."
+        if ($r.Reboot) { $script:NrRestart.Visible = $true; $script:NrStatus.Text = "$($r.Name) done - restart needed." }
+        Remove-Item $r.Log, $r.Script -ErrorAction SilentlyContinue
+        $script:NrOutput.SelectionStart = $script:NrOutput.TextLength; $script:NrOutput.ScrollToCaret()
+    }
+})
+
+function Start-NetFix([string]$Name) {
+    if ($script:Nr) { return }
+    $fix = $script:NrFixes[$Name]
+    $ans = [System.Windows.Forms.MessageBox]::Show($fix.Confirm, "$($script:ToolShortName) - $Name",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($ans -ne 'Yes') { return }
+
+    $header = New-Object System.Collections.Generic.List[string]
+    $header.Add("=== $Name - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===")
+    if ($fix.UserPart) {
+        # The per-user proxy lives in this user's registry hive: change it here, not in the elevated process
+        try {
+            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+            $cur = Get-ItemProperty $key -ErrorAction Stop
+            $header.Add(("> User proxy was: {0} {1}" -f $(if ($cur.ProxyEnable -eq 1) { 'ON' } else { 'off' }), $cur.ProxyServer))
+            if ($cur.ProxyEnable -eq 1) { Set-ItemProperty $key -Name ProxyEnable -Value 0; $header.Add('  user proxy turned off') }
+            if ($cur.AutoConfigURL) { $header.Add("  note: an automatic proxy script is set ($($cur.AutoConfigURL)) - left unchanged") }
+        } catch { $header.Add("  could not read the user proxy: $($_.Exception.Message)") }
+    }
+
+    $tmp = [IO.Path]::GetTempPath()
+    $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $log = Join-Path $tmp "windoct-fix-$id.log"
+    $ps1 = Join-Path $tmp "windoct-fix-$id.ps1"
+    $wrapped = "`$ErrorActionPreference = 'Continue'`r`n& {`r`n$($fix.Body)`r`n} *>&1 | ForEach-Object { if (`$_ -is [System.Management.Automation.ErrorRecord]) { `$_.Exception.Message } else { `"`$_`" } } | Where-Object { `$_ -and `$_ -ne 'System.Management.Automation.RemoteException' } | Out-File -FilePath '$log' -Encoding utf8 -Width 300"
+    [IO.File]::WriteAllText($ps1, $wrapped, (New-Object System.Text.UTF8Encoding $true))
+    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$ps1`"")
+    try {
+        $proc = if (Test-IsAdmin) { Start-Process powershell.exe -ArgumentList $psArgs -WindowStyle Hidden -PassThru }
+                else { Start-Process powershell.exe -ArgumentList $psArgs -Verb RunAs -WindowStyle Hidden -PassThru }
+    } catch {
+        Remove-Item $ps1 -ErrorAction SilentlyContinue
+        $header.Add('Cancelled - administrator approval was not given.')
+        $script:NrOutput.Text = $header -join "`r`n"
+        return
+    }
+    foreach ($b in $script:NrButtons) { $b.Enabled = $false }
+    $script:NrStatus.Text = "Running $Name..."
+    $script:NrOutput.Text = ($header -join "`r`n") + "`r`nRunning..."
+    $script:Nr = @{ Name = $Name; Proc = $proc; Log = $log; Script = $ps1; Reboot = $fix.Reboot; Header = $header }
+    $script:NrTimer.Start()
+}
+
+# One fast timer drives all three tools; it stops itself when nothing is running
+$script:NtTimer = New-Object System.Windows.Forms.Timer
+$script:NtTimer.Interval = 100
+$script:NtTimer.Add_Tick({
+    try { Update-ContinuousPing } catch { }
+    try { Update-LiveTrace } catch { }
+    try { Update-SpeedTest } catch { }
+    if (-not $script:Pg.Running -and -not $script:Tr.Running -and -not $script:Sp.Watching) { $script:NtTimer.Stop() }
+})
+
+if (-not $script:NetToolsAvailable) {
+    foreach ($b in @($script:PgBtn, $script:TrBtn, $script:SpBtn)) { $b.Enabled = $false }
+    $script:PgStats.Text = "Network tools are not available: $($script:NetToolsError)"
+}
+
 # ---- OS tab: operating system + Windows licence ----
 $page = New-Tab 'OS'
 $osKeys = @('Edition', 'Version', 'Build', 'Architecture', 'Installed', 'Last Boot', 'Uptime', 'Computer Name', 'User', 'Registered To', 'Language', 'Time Zone', 'Windows Folder')
@@ -3320,6 +4418,95 @@ $noSessions = if ($script:QuserAvailable) { 'No sessions reported' } else { 'Not
 $y = New-ListGroup $page 'Signed-in Sessions' 6 242 404 @('User', 'Session', 'ID', 'State', 'Idle', 'Logon Time') @(100, 76, 30, 56, 40, 90) $ud.Sessions $noSessions
 $y = New-ListGroup $page 'Local User Accounts' 6 $y 404 @('User', 'Enabled', 'Admin', 'Last Logon', 'Password Age') @(100, 54, 46, 106, 86) $ud.LocalUsers 'None found'
 $y = New-ListGroup $page 'Local Groups (hover a row for all members)' 6 $y 404 @('Group', 'Count', 'Members') @(140, 44, 208) $ud.Groups 'None found'
+
+# ---- Battery tab ----
+$page = New-Tab 'Battery'
+$script:BatPage = $page
+$bat = $script:Data.Battery
+if (-not $bat.Present) {
+    $null = New-InfoGroup $page 'Battery' 6 4 404 @('Battery') 80
+    ($page.Controls[0].Controls | Where-Object { $_ -is [System.Windows.Forms.TextBox] }).Text = $bat.Info['Battery']
+} else {
+    # Big charge gauge
+    $script:BatGauge = New-Object System.Windows.Forms.PictureBox
+    $script:BatGauge.Location = [System.Drawing.Point]::new(6, 6)
+    $script:BatGauge.Size = [System.Drawing.Size]::new(404, 44)
+    $script:BatPct = 0
+    $script:BatCharging = $false
+    $script:BatGauge.Add_Paint({
+        param($s, $e)
+        $gx = $e.Graphics
+        $gx.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $w = $s.ClientSize.Width - 10; $h = $s.ClientSize.Height - 2
+        $gx.DrawRectangle([System.Drawing.Pens]::DimGray, 0, 0, $w, $h)                       # body
+        $gx.FillRectangle([System.Drawing.Brushes]::DimGray, $w + 1, [int]($h * 0.3), 7, [int]($h * 0.4))   # terminal
+        $col = if ($script:BatPct -le 15) { [System.Drawing.Color]::FromArgb(210, 40, 40) } elseif ($script:BatPct -le 35) { [System.Drawing.Color]::FromArgb(230, 160, 0) } else { [System.Drawing.Color]::FromArgb(40, 170, 70) }
+        $br = New-Object System.Drawing.SolidBrush $col
+        $fillW = [int](($w - 4) * $script:BatPct / 100)
+        if ($fillW -gt 0) { $gx.FillRectangle($br, 3, 3, $fillW, $h - 5) }
+        $br.Dispose()
+        $txt = "$($script:BatPct) %" + $(if ($script:BatCharging) { '  (charging)' } else { '' })
+        $f = [System.Drawing.Font]::new('Segoe UI', [single]13, [System.Drawing.FontStyle]::Bold)
+        $sf = New-Object System.Drawing.StringFormat
+        $sf.Alignment = 'Center'; $sf.LineAlignment = 'Center'
+        $gx.DrawString($txt, $f, [System.Drawing.Brushes]::Black, [System.Drawing.RectangleF]::new(0, 0, $w, $h), $sf)
+        $f.Dispose()
+    })
+    $page.Controls.Add($script:BatGauge)
+
+    $script:BatLiveBoxes = New-InfoGroup $page 'Status (updates every 5 seconds)' 6 56 404 @('Status', 'Power Source', 'Remaining', 'Power Rate', 'Voltage', 'Time') 120
+    $infoKeys = @('Name', 'Manufacturer', 'Chemistry', 'Design Capacity', 'Full Charge Capacity', 'Health', 'Wear', 'Cycle Count', 'Power Plan')
+    $batInfoBoxes = New-InfoGroup $page 'Battery Health' 6 (56 + 24 + 6 * 26 + 6) 404 $infoKeys 120
+    Set-InfoValues $batInfoBoxes $bat.Info
+    $script:Tips.SetToolTip($batInfoBoxes['Health'], 'Full charge capacity compared with the capacity the battery had when new. Below about 80% you will notice shorter battery life; below 60% consider replacing it.')
+    $script:Tips.SetToolTip($batInfoBoxes['Cycle Count'], 'Number of full charge cycles. Most laptop batteries are rated for 300 - 1000 cycles.')
+    if ($null -ne $bat.HealthPct) {
+        $batInfoBoxes['Health'].ForeColor = if ($bat.HealthPct -lt 60) { [System.Drawing.Color]::FromArgb(190, 30, 30) } elseif ($bat.HealthPct -lt 80) { [System.Drawing.Color]::FromArgb(180, 110, 0) } else { [System.Drawing.Color]::FromArgb(0, 120, 0) }
+    }
+
+    $by = 56 + 24 + 6 * 26 + 6 + 24 + $infoKeys.Count * 26 + 6
+    $btnBatReport = New-Object System.Windows.Forms.Button
+    $btnBatReport.Text = 'Full battery report'
+    $btnBatReport.Location = [System.Drawing.Point]::new(6, $by)
+    $btnBatReport.Size = [System.Drawing.Size]::new(130, 26)
+    $script:Tips.SetToolTip($btnBatReport, 'Creates the Windows battery report (powercfg /batteryreport): capacity history, usage and life estimates. Opens in your browser.')
+    $btnBatReport.Add_Click({
+        $html = Join-Path ([IO.Path]::GetTempPath()) 'WinDoct-battery-report.html'
+        try {
+            & "$env:SystemRoot\System32\powercfg.exe" /batteryreport /output $html 2>$null | Out-Null
+            if (Test-Path $html) { Start-Process $html } else { throw 'powercfg did not create the report.' }
+        } catch { [void][System.Windows.Forms.MessageBox]::Show("Could not create the battery report: $($_.Exception.Message)", $script:ToolShortName) }
+    })
+    $page.Controls.Add($btnBatReport)
+    $btnPower = New-Object System.Windows.Forms.Button
+    $btnPower.Text = 'Power settings'
+    $btnPower.Location = [System.Drawing.Point]::new(142, $by)
+    $btnPower.Size = [System.Drawing.Size]::new(110, 26)
+    $btnPower.Add_Click({ Start-Process 'ms-settings:powersleep' })
+    $page.Controls.Add($btnPower)
+    $btnSaver = New-Object System.Windows.Forms.Button
+    $btnSaver.Text = 'Battery saver'
+    $btnSaver.Location = [System.Drawing.Point]::new(258, $by)
+    $btnSaver.Size = [System.Drawing.Size]::new(110, 26)
+    $btnSaver.Add_Click({ Start-Process 'ms-settings:batterysaver' })
+    $page.Controls.Add($btnSaver)
+
+    function Update-BatteryLive {
+        try {
+            $live = Get-BatteryLive $script:Data.Battery.FullCapacity
+            Set-InfoValues $script:BatLiveBoxes $live
+            $script:BatPct = $live['_pct']
+            $script:BatCharging = $live['Status'] -eq 'Charging'
+            $script:BatGauge.Invalidate()
+        } catch { }
+    }
+    $script:BatTimer = New-Object System.Windows.Forms.Timer
+    $script:BatTimer.Interval = 5000
+    $script:BatTimer.Add_Tick({ if ($script:Tabs.SelectedTab -eq $script:BatPage) { Update-BatteryLive } })
+    $tabs.Add_SelectedIndexChanged({ if ($script:Tabs.SelectedTab -eq $script:BatPage) { Update-BatteryLive } })
+    Update-BatteryLive
+    $script:BatTimer.Start()
+}
 
 # ---- Sound tab: speaker test, microphone test ----
 $page = New-Tab 'Sound'
@@ -3682,18 +4869,58 @@ $toolBoxes = New-InfoGroup $page 'This Tool' 6 80 404 $toolKeys
 Set-InfoValues $toolBoxes ([ordered]@{
     'Tool'       = $script:ToolName
     'Version'    = $script:ToolVersion
-    'Developer'  = 'Sarathlal SRL'
+    'Developer'  = 'Sarathlal Srl'
     'PowerShell' = '{0} ({1})' -f $PSVersionTable.PSVersion, $(if ($PSVersionTable.PSEdition) { $PSVersionTable.PSEdition } else { 'Desktop' })
     'Running As' = if (Test-IsAdmin) { 'Administrator (elevated)' } else { 'Standard (not elevated)' }
     'Script'     = if ($PSCommandPath) { $PSCommandPath } else { 'n/a' }
 })
 $y = 80 + 24 + $toolKeys.Count * 26 + 8
 
+# Developer info with clickable links
+$devLinks = @(
+    @('GitHub',  'https://github.com/srlsec'),
+    @('Website', 'https://srlsec.in/'),
+    @('X',       'https://x.com/srlsec_')
+)
+$g = New-Group $page 'Developer' 6 $y 404 (50 + $devLinks.Count * 24)
+$devName = New-Object System.Windows.Forms.Label
+$devName.Text = 'Sarathlal Srl'
+$devName.Font = [System.Drawing.Font]::new('Segoe UI', [single]10, [System.Drawing.FontStyle]::Bold)
+$devName.ForeColor = [System.Drawing.Color]::FromArgb(0, 70, 140)
+$devName.Location = [System.Drawing.Point]::new(10, 20)
+$devName.Size = [System.Drawing.Size]::new(380, 22)
+$g.Controls.Add($devName)
+$ly = 46
+foreach ($dl in $devLinks) {
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = $dl[0]
+    $lbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+    $lbl.Location = [System.Drawing.Point]::new(10, $ly)
+    $lbl.Size = [System.Drawing.Size]::new(60, 20)
+    $g.Controls.Add($lbl)
+    $link = New-Object System.Windows.Forms.LinkLabel
+    $link.Text = $dl[1]
+    $link.Tag = $dl[1]
+    $link.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $link.Location = [System.Drawing.Point]::new(74, $ly)
+    $link.Size = [System.Drawing.Size]::new(316, 20)
+    $link.Add_LinkClicked({
+        try { Start-Process $this.Tag; $this.LinkVisited = $true }
+        catch { [void][System.Windows.Forms.MessageBox]::Show("Could not open $($this.Tag)", $script:ToolShortName) }
+    })
+    $script:Tips.SetToolTip($link, "Open $($dl[1]) in your browser")
+    $g.Controls.Add($link)
+    $ly += 24
+}
+$y += $g.Height + 8
+
 $about = New-Object System.Windows.Forms.Label
 $about.Text = (@(
-    'What it shows: CPU (with live usage), mainboard and BIOS, memory and modules, graphics, storage and disk health, network (with live traffic and quick tests), operating system and licence, security, Windows Update and crash history, users and groups.'
+    'What it shows: CPU (with live usage), mainboard and BIOS, memory and modules, graphics, storage and disk health, network (live traffic, Wi-Fi), operating system and licence, security (incl. Smart App Control), Windows Update and crash history, users and groups, battery health, installed apps.'
     ''
-    'How it works: PowerShell and Windows Forms only. It reads CIM/WMI, the registry, performance counters and Windows APIs - no drivers, nothing installed, nothing changed on the PC.'
+    'Tools: Net Tools - continuous ping with report, live traceroute, speed test and network reset fixes. Sound - speaker left/right test and microphone level / record test. Apps - search, sort and uninstall programs and Store apps.'
+    ''
+    'How it works: PowerShell and Windows Forms only. It reads CIM/WMI, the registry, performance counters and Windows APIs - no drivers, nothing installed. It only changes the PC when you press a fix or Remove button, and always asks first.'
     ''
     'Not shown (needs a kernel driver): live core voltage, memory timings, raw SPD data, CPU temperatures. TDP and process node come from a lookup table.'
     ''
@@ -3701,7 +4928,7 @@ $about.Text = (@(
 ) -join "`r`n")
 $about.ForeColor = [System.Drawing.Color]::DimGray
 $about.Location = [System.Drawing.Point]::new(10, $y)
-$about.Size = [System.Drawing.Size]::new(400, 190)
+$about.Size = [System.Drawing.Size]::new(400, 300)
 $page.Controls.Add($about)
 
 # ---- Bottom bar ----
@@ -3831,6 +5058,9 @@ $form.Add_Shown({
 $form.Add_FormClosed({
     $script:Timer.Stop(); $script:Timer.Dispose()
     try { $script:MicTimer.Stop(); if ($script:AudioAvailable) { [PcInfoAudio]::Stop() } } catch { }
+    try { if ($script:BatTimer) { $script:BatTimer.Stop(); $script:BatTimer.Dispose() } } catch { }
+    try { $script:NrTimer.Stop() } catch { }
+    try { $script:NtTimer.Stop(); if ($script:NetToolsAvailable) { [WdSpeedTest]::Stop() } } catch { }
     try { if ($script:SoundPlayer) { $script:SoundPlayer.Stop(); $script:SoundPlayer.Dispose() } } catch { }
 })
 
